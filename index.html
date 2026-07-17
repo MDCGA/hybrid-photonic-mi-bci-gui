@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#07111f">
+  <title>光电混合运动想象脑机接口 · 单窗口推理演示</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="ambient ambient-a"></div>
+  <div class="ambient ambient-b"></div>
+  <main class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark"><span></span><span></span><span></span></div>
+        <div>
+          <p class="eyebrow">HYBRID PHOTONIC MI-BCI</p>
+          <h1>单窗口在线推理演示</h1>
+        </div>
+      </div>
+      <div class="connection">
+        <span id="connectionDot" class="status-dot"></span>
+        <div>
+          <strong id="connectionText">正在连接推理服务</strong>
+          <small id="apiAddress"></small>
+        </div>
+      </div>
+    </header>
+
+    <section class="hero-grid">
+      <article class="card intro-card">
+        <div class="card-heading">
+          <div>
+            <p class="section-kicker">DEMO SCENARIO</p>
+            <h2>一次推理，完整呈现</h2>
+          </div>
+        </div>
+        <p class="intro-copy">从真实运动想象脑电窗口出发，依次完成 FBCSP 特征提取、紧凑神经网络编码、经验库光子扫描与拒识决策。</p>
+        <p id="personalizationSummary" class="personalization-summary">正在读取个体化配置</p>
+        <div class="metadata">
+          <div><span>数据集</span><strong id="datasetValue">—</strong></div>
+          <div><span>试次编号</span><strong id="trialValue">—</strong></div>
+          <div><span>执行后端</span><strong id="backendValue">—</strong></div>
+        </div>
+        <div class="controls">
+          <button id="startButton" class="primary-button" disabled>
+            <span class="play-icon">▶</span><span>开始单次推理</span>
+          </button>
+          <label class="speed-control">受试者
+            <select id="subjectSelect"></select>
+          </label>
+          <label class="speed-control">测试窗口
+            <input id="evaluationIndex" type="number" min="1" value="1">
+          </label>
+        </div>
+      </article>
+
+      <article id="decisionCard" class="card decision-card idle">
+        <p class="section-kicker">DECISION OUTPUT</p>
+        <div class="decision-body">
+          <div class="decision-symbol" id="decisionSymbol">⌁</div>
+          <div>
+            <span class="decision-label">当前状态</span>
+            <h2 id="decisionValue">等待推理</h2>
+            <p id="decisionSubtext">点击开始后展示本窗口的分类结论</p>
+          </div>
+        </div>
+        <div class="decision-stats">
+          <div><span>置信度</span><strong id="confidenceValue">—</strong></div>
+          <div><span>在线耗时</span><strong id="latencyValue">—</strong></div>
+          <div><span>Tile 计算</span><strong id="tileValue">—</strong></div>
+        </div>
+      </article>
+    </section>
+
+    <section class="workspace-grid">
+      <article class="card signal-card">
+        <div class="card-heading compact">
+          <div>
+            <p class="section-kicker">EEG WINDOW</p>
+            <h3>BCICIV 评估窗口 · 运动皮层通道</h3>
+          </div>
+          <div id="channelLegend" class="legend channel-legend">8 CHANNELS</div>
+        </div>
+        <div class="canvas-wrap">
+          <canvas id="signalCanvas"></canvas>
+          <div id="signalPlaceholder" class="canvas-placeholder">等待载入脑电窗口</div>
+        </div>
+        <div class="axis-note"><span>0.0 s</span><span id="axisWindowText">真实运动想象窗口 · 通道归一化显示</span><span id="axisEnd">—</span></div>
+      </article>
+
+      <article class="card probability-card">
+        <div class="card-heading compact">
+          <div>
+            <p class="section-kicker">CLASS EVIDENCE</p>
+            <h3>类别证据</h3>
+          </div>
+          <span class="mini-note">模型真实输出</span>
+        </div>
+        <div id="probabilityBars" class="probability-bars">
+          <div class="prob-row"><span>左手</span><div><i style="width:0%"></i></div><b>—</b></div>
+          <div class="prob-row"><span>右手</span><div><i style="width:0%"></i></div><b>—</b></div>
+          <div class="prob-row"><span>脚</span><div><i style="width:0%"></i></div><b>—</b></div>
+        </div>
+        <div class="truth-row"><span>拒识判断</span><strong id="rejectionValue">—</strong></div>
+        <div class="truth-row"><span>真实标签</span><strong id="truthValue">—</strong></div>
+      </article>
+    </section>
+
+    <section class="card pipeline-card">
+      <div class="card-heading">
+        <div>
+          <p class="section-kicker">INFERENCE PIPELINE</p>
+          <h2>在线数据流</h2>
+        </div>
+        <div id="runState" class="run-state">系统就绪后可开始</div>
+      </div>
+      <div id="pipeline" class="pipeline"></div>
+    </section>
+
+    <section class="bottom-grid">
+      <article class="card telemetry-card">
+        <div class="card-heading compact">
+          <div><p class="section-kicker">PHOTONIC TELEMETRY</p><h3>自适应精度监控</h3></div>
+          <span class="tile-chip">2 × 8 TILE</span>
+        </div>
+        <div id="precisionGrid" class="precision-grid">
+          <div class="empty-state">光子扫描阶段将显示精度策略</div>
+        </div>
+      </article>
+      <article class="card log-card">
+        <div class="card-heading compact">
+          <div><p class="section-kicker">EVENT STREAM</p><h3>推理事件</h3></div>
+          <button id="clearLogButton" class="text-button">清空</button>
+        </div>
+        <div id="eventLog" class="event-log"><p><time>--:--:--</time> 等待连接后端服务</p></div>
+      </article>
+    </section>
+
+    <footer>
+      <span>光电混合运动想象脑机接口</span>
+      <span id="dataNotice">EEG、概率、决策与遥测均由真实单窗口接口产生</span>
+    </footer>
+  </main>
+  <script src="app.js"></script>
+</body>
+</html>
