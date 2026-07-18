@@ -1,6 +1,18 @@
 const params = new URLSearchParams(window.location.search);
-const API_BASE = (params.get("api") || localStorage.getItem("bci-demo-api") || "http://localhost:8000").replace(/\/$/, "");
-localStorage.setItem("bci-demo-api", API_BASE);
+const explicitApiBase = normalizeApiBase(params.get("api"));
+const explicitDataset = normalizeDatasetKey(params.get("dataset"));
+const CONNECT_TIMEOUT_MS = 5000;
+const DEFAULT_DATASET = "bciciv_1_asc";
+const DEFAULT_API_BASES = [
+  "http://localhost:8000",
+  "http://127.0.0.1:8000",
+  "http://host.docker.internal:8000",
+  "http://localhost:7000",
+];
+const CHANNEL_COLORS = ["#22d3c5", "#53a9ff", "#8b7cf6", "#d879f5", "#f06d9f", "#f58a62", "#f5bb62", "#9fd36d"];
+const apiCandidates = buildApiCandidates();
+let API_BASE = apiCandidates[0];
+persistApiBase(API_BASE);
 
 const stageNames = {
   window: ["EEG 窗口输入", "读取所选真实运动想象脑电窗口"],
@@ -12,7 +24,14 @@ const stageNames = {
 };
 
 const labelMap = { left: "左手", right: "右手", foot: "脚", reject: "拒识" };
-const state = { metadata: null, source: null, running: false, signal: null, animationFrame: null };
+const state = {
+  metadata: null,
+  dataset: explicitDataset || normalizeDatasetKey(localStorage.getItem("bci-demo-dataset")) || DEFAULT_DATASET,
+  source: null,
+  running: false,
+  signal: null,
+  animationFrame: null,
+};
 
 const elements = {
   connectionDot: document.querySelector("#connectionDot"),
@@ -22,6 +41,7 @@ const elements = {
   trialValue: document.querySelector("#trialValue"),
   backendValue: document.querySelector("#backendValue"),
   startButton: document.querySelector("#startButton"),
+  datasetSelect: document.querySelector("#datasetSelect"),
   subjectSelect: document.querySelector("#subjectSelect"),
   evaluationIndex: document.querySelector("#evaluationIndex"),
   pipeline: document.querySelector("#pipeline"),
@@ -31,6 +51,11 @@ const elements = {
   signalCanvas: document.querySelector("#signalCanvas"),
   signalPlaceholder: document.querySelector("#signalPlaceholder"),
   channelLegend: document.querySelector("#channelLegend"),
+  spectrumCanvas: document.querySelector("#spectrumCanvas"),
+  spectrumPlaceholder: document.querySelector("#spectrumPlaceholder"),
+  spectrumLegend: document.querySelector("#spectrumLegend"),
+  spectrumTitle: document.querySelector("#spectrumTitle"),
+  spectrumAxisEnd: document.querySelector("#spectrumAxisEnd"),
   decisionCard: document.querySelector("#decisionCard"),
   decisionSymbol: document.querySelector("#decisionSymbol"),
   decisionValue: document.querySelector("#decisionValue"),
@@ -44,35 +69,51 @@ const elements = {
   precisionGrid: document.querySelector("#precisionGrid"),
   dataNotice: document.querySelector("#dataNotice"),
   personalizationSummary: document.querySelector("#personalizationSummary"),
+  signalTitle: document.querySelector("#signalTitle"),
   axisWindowText: document.querySelector("#axisWindowText"),
   axisEnd: document.querySelector("#axisEnd"),
 };
 
 elements.apiAddress.textContent = API_BASE;
 elements.startButton.addEventListener("click", startInference);
-elements.subjectSelect.addEventListener("change", () => loadMetadata(elements.subjectSelect.value));
+elements.datasetSelect.addEventListener("change", () => {
+  resetSignalViews();
+  loadMetadata(null, false, elements.datasetSelect.value);
+});
+elements.subjectSelect.addEventListener("change", () => {
+  resetSignalViews();
+  loadMetadata(elements.subjectSelect.value, false, state.dataset);
+});
 elements.clearLogButton.addEventListener("click", () => { elements.eventLog.innerHTML = ""; });
-window.addEventListener("resize", () => state.signal && drawSignal(state.signal, 1));
+window.addEventListener("resize", () => state.signal && drawSignalViews(state.signal, 1));
 
 initialize();
 
 async function initialize() {
-  await loadMetadata("a", true);
+  await loadMetadata(null, true, state.dataset);
 }
 
-async function loadMetadata(subject, initial = false) {
+async function loadMetadata(subject, initial = false, dataset = state.dataset) {
   try {
     elements.startButton.disabled = true;
-    const response = await fetch(`${API_BASE}/api/demo?subject=${encodeURIComponent(subject)}`, { cache: "no-store" });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    state.metadata = await response.json();
+    const selectedDataset = normalizeDatasetKey(dataset) || DEFAULT_DATASET;
+    const { metadata, apiBase } = await fetchMetadataWithFallback(selectedDataset, subject);
+    if (apiBase !== API_BASE) {
+      API_BASE = apiBase;
+      elements.apiAddress.textContent = API_BASE;
+      persistApiBase(API_BASE);
+      logEvent(`自动切换后端地址：${API_BASE}`);
+    }
+    state.metadata = metadata;
+    state.dataset = metadata.dataset_key || selectedDataset;
+    persistDataset(state.dataset);
     renderMetadata(state.metadata);
     setConnection(true, "推理服务已连接");
     elements.startButton.disabled = false;
     logEvent(
       initial
         ? "后端服务就绪，可开始单窗口推理"
-        : `已切换到受试者 ${state.metadata.subject}`
+        : `已切换到 ${metadata.dataset_label || metadata.dataset} / 受试者 ${metadata.subject_label || metadata.subject}`
     );
   } catch (error) {
     setConnection(false, "无法连接推理服务");
@@ -82,20 +123,114 @@ async function loadMetadata(subject, initial = false) {
   }
 }
 
+async function fetchMetadataWithFallback(dataset, subject) {
+  const targets = explicitApiBase ? [explicitApiBase] : apiCandidates;
+  let lastError = new Error("后端服务不可达");
+  const query = new URLSearchParams();
+  query.set("dataset", dataset || DEFAULT_DATASET);
+  if (subject) query.set("subject", subject);
+  for (const apiBase of targets) {
+    try {
+      const response = await fetchWithTimeout(
+        `${apiBase}/api/demo?${query.toString()}`,
+        { cache: "no-store" },
+        CONNECT_TIMEOUT_MS
+      );
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const metadata = await response.json();
+      return { metadata, apiBase };
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError;
+}
+
+async function fetchWithTimeout(url, options, timeoutMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } catch (error) {
+    if (error.name === "AbortError") {
+      throw new Error(`连接超时（>${timeoutMs} ms）`);
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function buildApiCandidates() {
+  if (explicitApiBase) return [explicitApiBase];
+  const savedApiBase = normalizeApiBase(localStorage.getItem("bci-demo-api"));
+  const candidates = [];
+  if (savedApiBase) candidates.push(savedApiBase);
+  DEFAULT_API_BASES.forEach(base => {
+    if (!candidates.includes(base)) candidates.push(base);
+  });
+  return candidates;
+}
+
+function normalizeApiBase(value) {
+  return (value || "").trim().replace(/\/$/, "");
+}
+
+function normalizeDatasetKey(value) {
+  const normalized = (value || "").trim().toLowerCase().replace(/[\s-]+/g, "_");
+  if (!normalized) return "";
+  const compact = normalized.replaceAll("_", "");
+  const aliases = {
+    "1": "bciciv_1_asc",
+    dataset1: "bciciv_1_asc",
+    bciciv: "bciciv_1_asc",
+    bciciv1: "bciciv_1_asc",
+    bciciv_1: "bciciv_1_asc",
+    bciciv1asc: "bciciv_1_asc",
+    bciciv_1_asc: "bciciv_1_asc",
+    "2": "bnci2014_004",
+    dataset2: "bnci2014_004",
+    bnci: "bnci2014_004",
+    bnci004: "bnci2014_004",
+    bnci2014_004: "bnci2014_004",
+    bnci2014004: "bnci2014_004",
+    bciciv2b: "bnci2014_004",
+    bciciv_2b: "bnci2014_004",
+    "2b": "bnci2014_004",
+  };
+  return aliases[normalized] || aliases[compact] || normalized;
+}
+
+function persistApiBase(value) {
+  if (value) localStorage.setItem("bci-demo-api", value);
+}
+
+function persistDataset(value) {
+  if (value) localStorage.setItem("bci-demo-dataset", value);
+}
+
 function renderMetadata(metadata) {
-  elements.datasetValue.textContent = `${metadata.dataset} / 受试者 ${metadata.subject}`;
+  renderDatasetOptions(metadata);
+  renderSubjectOptions(metadata);
+  renderProbabilityRows(metadata.command_class_names || []);
+  const subjectText = metadata.subject_label || metadata.subject;
+  elements.datasetValue.textContent = `${metadata.dataset_label || metadata.dataset} / 受试者 ${subjectText}`;
   elements.trialValue.textContent = `测试窗口 #1 / ${metadata.evaluation_count}`;
   elements.backendValue.textContent = metadata.backend;
-  elements.personalizationSummary.textContent = `基础训练：${metadata.training_subjects.join("、")} · 个体校准：${metadata.subject}（${metadata.calibration_windows} 个窗口）`;
-  if (!elements.subjectSelect.options.length) {
-    elements.subjectSelect.innerHTML = metadata.subjects
-      .map(subject => `<option value="${subject}">${subject}</option>`)
-      .join("");
-  }
+  elements.personalizationSummary.textContent = metadata.training_summary && metadata.calibration_summary
+    ? `${metadata.training_summary} · ${metadata.calibration_summary}`
+    : `基础训练：${metadata.training_subjects.join("、")} · 个体校准：${subjectText}（${metadata.calibration_windows} 个窗口）`;
+  elements.datasetSelect.value = metadata.dataset_key;
   elements.subjectSelect.value = metadata.subject;
   elements.evaluationIndex.max = String(metadata.evaluation_count);
   elements.evaluationIndex.value = String((metadata.default_evaluation_index || 0) + 1);
   const duration = metadata.window_seconds[1] - metadata.window_seconds[0];
+  const channelNames = metadata.channel_names || [];
+  const spectrumMaxHz = Math.min(40, metadata.sample_rate_hz / 2);
+  elements.signalTitle.textContent = `${metadata.dataset} 评估窗口 · 全部 ${channelNames.length} 路模型输入 EEG`;
+  elements.spectrumTitle.textContent = `${metadata.dataset} · 全部 ${channelNames.length} 路 EEG 叠加频谱`;
+  elements.spectrumAxisEnd.textContent = `${spectrumMaxHz.toFixed(0)} Hz`;
+  renderChannelLegends(channelNames);
   elements.axisWindowText.textContent = `真实运动想象窗口 · ${duration.toFixed(1)} s · 通道归一化显示`;
   elements.axisEnd.textContent = `${duration.toFixed(1)} s`;
   elements.pipeline.innerHTML = metadata.stages.map((stage, index) => {
@@ -107,8 +242,38 @@ function renderMetadata(metadata) {
     </div>`;
   }).join("");
   elements.runState.textContent = metadata.runtime_ready
-    ? `受试者 ${metadata.subject} 的个体化运行时已就绪`
-    : `受试者 ${metadata.subject} 首次推理时将准备个体化运行时`;
+    ? `受试者 ${subjectText} 的个体化运行时已就绪`
+    : `受试者 ${subjectText} 首次推理时将准备个体化运行时`;
+}
+
+function renderDatasetOptions(metadata) {
+  const datasets = metadata.datasets || [{ key: metadata.dataset_key, label: metadata.dataset_label || metadata.dataset }];
+  const signature = datasets.map(item => `${item.key}:${item.label}:${item.available}`).join("|");
+  if (elements.datasetSelect.dataset.signature !== signature) {
+    elements.datasetSelect.innerHTML = datasets
+      .map(item => `<option value="${escapeHtml(item.key)}"${item.available === false ? " disabled" : ""}>${escapeHtml(item.label || item.name || item.key)}</option>`)
+      .join("");
+    elements.datasetSelect.dataset.signature = signature;
+  }
+}
+
+function renderSubjectOptions(metadata) {
+  const subjects = metadata.subjects || [];
+  const signature = `${metadata.dataset_key}:${subjects.join("|")}`;
+  if (elements.subjectSelect.dataset.signature !== signature) {
+    elements.subjectSelect.innerHTML = subjects
+      .map(subject => `<option value="${escapeHtml(subject)}">${escapeHtml(formatSubjectLabel(metadata.dataset_key, subject))}</option>`)
+      .join("");
+    elements.subjectSelect.dataset.signature = signature;
+  }
+}
+
+function renderProbabilityRows(classNames) {
+  const names = classNames.length ? classNames : ["left", "right", "foot"];
+  elements.probabilityBars.innerHTML = names.map(name => `
+    <div class="prob-row" data-label="${escapeHtml(name)}">
+      <span>${escapeHtml(labelMap[name] || name)}</span><div><i style="width:0%"></i></div><b>—</b>
+    </div>`).join("");
 }
 
 function startInference() {
@@ -119,19 +284,24 @@ function startInference() {
   elements.startButton.querySelector("span:last-child").textContent = "推理进行中";
   elements.runState.textContent = state.metadata.runtime_ready
     ? "在线流水线正在执行"
-    : `正在首次准备受试者 ${state.metadata.subject} 的个体化运行时`;
+    : `正在首次准备受试者 ${state.metadata.subject_label || state.metadata.subject} 的个体化运行时`;
   logEvent("发起单窗口推理请求");
 
   const selectedWindow = Number(elements.evaluationIndex.value);
   const evaluationIndex = selectedWindow - 1;
   const subject = elements.subjectSelect.value;
-  const source = new EventSource(`${API_BASE}/api/inference/stream?subject=${encodeURIComponent(subject)}&evaluation_index=${evaluationIndex}`);
+  const query = new URLSearchParams({
+    dataset: state.metadata.dataset_key || state.dataset,
+    subject,
+    evaluation_index: String(evaluationIndex),
+  });
+  const source = new EventSource(`${API_BASE}/api/inference/stream?${query.toString()}`);
   state.source = source;
-  source.addEventListener("run_started", event => handleRunStarted(JSON.parse(event.data)));
-  source.addEventListener("stage_started", event => handleStageStarted(JSON.parse(event.data)));
-  source.addEventListener("stage_completed", event => handleStageCompleted(JSON.parse(event.data)));
-  source.addEventListener("run_completed", event => handleRunCompleted(JSON.parse(event.data)));
-  source.addEventListener("run_failed", event => handleRunFailed(JSON.parse(event.data)));
+  bindStreamEvent(source, "run_started", handleRunStarted);
+  bindStreamEvent(source, "stage_started", handleStageStarted);
+  bindStreamEvent(source, "stage_completed", handleStageCompleted);
+  bindStreamEvent(source, "run_completed", handleRunCompleted);
+  bindStreamEvent(source, "run_failed", handleRunFailed);
   source.onerror = () => {
     if (!state.running) return;
     logEvent("事件流意外中断");
@@ -139,10 +309,36 @@ function startInference() {
   };
 }
 
+function bindStreamEvent(source, eventName, handler) {
+  source.addEventListener(eventName, event => {
+    let payload;
+    try {
+      payload = parseSsePayload(event.data);
+    } catch (error) {
+      logEvent(`${eventName} 数据格式异常：${error.message}`);
+      finishRun("后端返回了非标准 JSON 数据");
+      return;
+    }
+    handler(payload);
+  });
+}
+
+function parseSsePayload(rawData) {
+  try {
+    return JSON.parse(rawData);
+  } catch {
+    // Backends may emit NaN/Infinity, which is not valid JSON for JSON.parse.
+    const sanitized = rawData
+      .replace(/\b-?Infinity\b/g, "null")
+      .replace(/\bNaN\b/g, "null");
+    return JSON.parse(sanitized);
+  }
+}
+
 function handleRunStarted(payload) {
   elements.truthValue.textContent = labelMap[payload.run.true_label] || payload.run.true_label;
   elements.trialValue.textContent = `测试窗口 #${payload.run.evaluation_index + 1} / ${state.metadata.evaluation_count}`;
-  logEvent(`载入受试者 ${payload.run.subject} 的测试窗口 #${payload.run.evaluation_index + 1}`);
+  logEvent(`载入 ${payload.run.dataset_label || payload.run.dataset} / 受试者 ${payload.run.subject_label || payload.run.subject} 的测试窗口 #${payload.run.evaluation_index + 1}`);
 }
 
 function handleStageStarted(payload) {
@@ -155,6 +351,8 @@ function handleStageStarted(payload) {
   if (stage.signal) {
     state.signal = stage.signal;
     elements.signalPlaceholder.style.display = "none";
+    elements.spectrumPlaceholder.style.display = stage.signal.spectrum ? "none" : "";
+    renderChannelLegends(stage.signal.channels.map(channel => channel.name));
     animateSignal(stage.signal);
     elements.axisWindowText.textContent = `真实运动想象窗口 · ${stage.signal.duration_seconds.toFixed(1)} s · 通道归一化显示`;
     elements.axisEnd.textContent = `${stage.signal.duration_seconds.toFixed(1)} s`;
@@ -180,24 +378,28 @@ function handleStageCompleted(payload) {
 function handleRunCompleted(payload) {
   const result = payload.result;
   const translated = labelMap[result.predicted_label] || result.predicted_label;
+  const confidence = toFiniteNumber(result.confidence);
+  const rejectionThreshold = toFiniteNumber(result.reject_threshold);
+  const onlineTotalMs = toFiniteNumber(result.online_total_ms);
+  const tileCount = toFiniteNumber(result.tile_count);
   elements.decisionCard.classList.remove("idle");
   elements.decisionCard.classList.add("success");
   elements.decisionSymbol.textContent = result.predicted_label === "left" ? "←" : result.predicted_label === "right" ? "→" : "●";
   elements.decisionValue.textContent = translated;
-  const rejectionThreshold = `${(result.reject_threshold * 100).toFixed(2)}%`;
+  const rejectionThresholdText = rejectionThreshold == null ? "—" : `${(rejectionThreshold * 100).toFixed(2)}%`;
   elements.decisionSubtext.textContent = result.rejected
-    ? `触发拒识（置信度阈值 ${rejectionThreshold}）`
-    : `通过拒识判断（置信度阈值 ${rejectionThreshold}）`;
-  elements.confidenceValue.textContent = `${(result.confidence * 100).toFixed(2)}%`;
-  elements.latencyValue.textContent = formatDuration(result.online_total_ms);
-  elements.tileValue.textContent = formatNumber(result.tile_count);
+    ? `触发拒识（置信度阈值 ${rejectionThresholdText}）`
+    : `通过拒识判断（置信度阈值 ${rejectionThresholdText}）`;
+  elements.confidenceValue.textContent = confidence == null ? "—" : `${(confidence * 100).toFixed(2)}%`;
+  elements.latencyValue.textContent = onlineTotalMs == null ? "—" : formatDuration(onlineTotalMs);
+  elements.tileValue.textContent = tileCount == null ? "—" : formatNumber(tileCount);
   elements.rejectionValue.textContent = result.rejected ? "拒识" : "通过";
   elements.rejectionValue.className = result.rejected ? "rejected" : "accepted";
   elements.dataNotice.textContent = result.notice;
   renderProbabilities(result.probabilities);
   elements.runState.textContent = "单窗口推理完成";
   state.metadata.runtime_ready = true;
-  logEvent(`输出指令：${translated}，置信度 ${(result.confidence * 100).toFixed(2)}%`);
+  logEvent(`输出指令：${translated}，置信度 ${confidence == null ? "不可用" : `${(confidence * 100).toFixed(2)}%`}`);
   finishRun();
 }
 
@@ -240,12 +442,23 @@ function resetRun() {
 }
 
 function renderProbabilities(probabilities) {
-  const rows = [...elements.probabilityBars.querySelectorAll(".prob-row")];
+  let rows = [...elements.probabilityBars.querySelectorAll(".prob-row")];
+  if (rows.length !== probabilities.length) {
+    renderProbabilityRows(probabilities.map(probability => probability.label));
+    rows = [...elements.probabilityBars.querySelectorAll(".prob-row")];
+  }
   probabilities.forEach((probability, index) => {
     const row = rows[index];
     if (!row) return;
-    row.querySelector("i").style.width = `${Math.max(1, probability.value * 100)}%`;
-    row.querySelector("b").textContent = `${(probability.value * 100).toFixed(1)}%`;
+    row.querySelector("span").textContent = labelMap[probability.label] || probability.label;
+    const value = toFiniteNumber(probability.value);
+    if (value == null) {
+      row.querySelector("i").style.width = "0%";
+      row.querySelector("b").textContent = "—";
+      return;
+    }
+    row.querySelector("i").style.width = `${Math.max(1, value * 100)}%`;
+    row.querySelector("b").textContent = `${(value * 100).toFixed(1)}%`;
   });
 }
 
@@ -264,11 +477,16 @@ function animateSignal(signal) {
   const duration = 850;
   const frame = now => {
     const progress = Math.min((now - startedAt) / duration, 1);
-    drawSignal(signal, 1 - Math.pow(1 - progress, 3));
+    drawSignalViews(signal, 1 - Math.pow(1 - progress, 3));
     if (progress < 1) state.animationFrame = requestAnimationFrame(frame);
     else state.animationFrame = null;
   };
   state.animationFrame = requestAnimationFrame(frame);
+}
+
+function drawSignalViews(signal, progress = 1) {
+  drawSignal(signal, progress);
+  if (signal.spectrum) drawSpectrum(signal.spectrum, progress);
 }
 
 function drawSignal(signal, progress = 1) {
@@ -289,25 +507,22 @@ function drawSignal(signal, progress = 1) {
     const x = plotLeft + plotWidth * index / 14;
     context.beginPath(); context.moveTo(x, 0); context.lineTo(x, height); context.stroke();
   }
-  const colors = ["#22d3c5", "#53a9ff", "#8b7cf6", "#d879f5", "#f06d9f", "#f58a62", "#f5bb62", "#9fd36d"];
   const displayChannels = signal.channels;
+  if (!displayChannels.length) return;
   const rowHeight = height / displayChannels.length;
   for (let index = 0; index <= displayChannels.length; index += 1) {
     const y = index * rowHeight;
     context.beginPath(); context.moveTo(0, y); context.lineTo(width, y); context.stroke();
   }
-  elements.channelLegend.innerHTML = displayChannels.map((channel, index) =>
-    `<span><i style="color:${colors[index % colors.length]};background:${colors[index % colors.length]}"></i><b>${channel.name}</b></span>`
-  ).join("");
   displayChannels.forEach((channel, channelIndex) => {
     const baseline = rowHeight * (channelIndex + 0.5);
     const amplitude = rowHeight * 0.34;
     const maxAbsoluteValue = Math.max(...channel.values.map(value => Math.abs(value)), 1e-9);
     const visibleSamples = Math.max(2, Math.floor(channel.values.length * progress));
     context.beginPath();
-    context.strokeStyle = colors[channelIndex % colors.length];
+    context.strokeStyle = CHANNEL_COLORS[channelIndex % CHANNEL_COLORS.length];
     context.lineWidth = 1.25;
-    context.shadowColor = colors[channelIndex % colors.length];
+    context.shadowColor = CHANNEL_COLORS[channelIndex % CHANNEL_COLORS.length];
     context.shadowBlur = 4;
     channel.values.slice(0, visibleSamples).forEach((value, index) => {
       const x = plotLeft + index / (channel.values.length - 1) * plotWidth;
@@ -316,10 +531,96 @@ function drawSignal(signal, progress = 1) {
     });
     context.stroke();
     context.shadowBlur = 0;
-    context.fillStyle = colors[channelIndex % colors.length];
+    context.fillStyle = CHANNEL_COLORS[channelIndex % CHANNEL_COLORS.length];
     context.font = "600 10px sans-serif";
     context.textBaseline = "middle";
     context.fillText(channel.name, 10, baseline);
+  });
+}
+
+function drawSpectrum(spectrum, progress = 1) {
+  const frequencies = spectrum.frequencies_hz || [];
+  const channels = spectrum.channels || [];
+  if (frequencies.length < 2 || !channels.length) return;
+
+  const canvas = elements.spectrumCanvas;
+  const ratio = window.devicePixelRatio || 1;
+  const width = canvas.clientWidth;
+  const height = canvas.clientHeight;
+  canvas.width = Math.round(width * ratio);
+  canvas.height = Math.round(height * ratio);
+  const context = canvas.getContext("2d");
+  context.scale(ratio, ratio);
+  context.clearRect(0, 0, width, height);
+
+  const plotLeft = 48;
+  const plotRight = 14;
+  const plotTop = 12;
+  const plotBottom = 27;
+  const plotWidth = width - plotLeft - plotRight;
+  const plotHeight = height - plotTop - plotBottom;
+  const floorDb = Number(spectrum.floor_db) || -60;
+  const maxFrequency = Number(spectrum.max_frequency_hz) || frequencies[frequencies.length - 1];
+  context.font = "9px sans-serif";
+  context.lineWidth = 1;
+
+  for (let db = 0; db >= floorDb; db -= 20) {
+    const y = plotTop + (0 - db) / (0 - floorDb) * plotHeight;
+    context.strokeStyle = "rgba(135,183,217,.09)";
+    context.beginPath(); context.moveTo(plotLeft, y); context.lineTo(width - plotRight, y); context.stroke();
+    context.fillStyle = "#506a7d";
+    context.textAlign = "right";
+    context.textBaseline = "middle";
+    context.fillText(`${db} dB`, plotLeft - 7, y);
+  }
+
+  const frequencyStep = maxFrequency <= 20 ? 5 : 10;
+  for (let hz = 0; hz <= maxFrequency + 1e-9; hz += frequencyStep) {
+    const x = plotLeft + hz / maxFrequency * plotWidth;
+    context.strokeStyle = "rgba(135,183,217,.07)";
+    context.beginPath(); context.moveTo(x, plotTop); context.lineTo(x, plotTop + plotHeight); context.stroke();
+    context.fillStyle = "#506a7d";
+    context.textAlign = "center";
+    context.textBaseline = "top";
+    context.fillText(`${hz}`, x, plotTop + plotHeight + 7);
+  }
+
+  const visibleBins = Math.max(2, Math.floor(frequencies.length * progress));
+  channels.forEach((channel, channelIndex) => {
+    const values = channel.values_db || [];
+    context.beginPath();
+    context.strokeStyle = CHANNEL_COLORS[channelIndex % CHANNEL_COLORS.length];
+    context.lineWidth = 1.4;
+    context.globalAlpha = 0.9;
+    for (let index = 0; index < Math.min(visibleBins, values.length); index += 1) {
+      const x = plotLeft + frequencies[index] / maxFrequency * plotWidth;
+      const boundedDb = Math.max(floorDb, Math.min(0, Number(values[index])));
+      const y = plotTop + (0 - boundedDb) / (0 - floorDb) * plotHeight;
+      if (index === 0) context.moveTo(x, y); else context.lineTo(x, y);
+    }
+    context.stroke();
+  });
+  context.globalAlpha = 1;
+}
+
+function renderChannelLegends(channelNames) {
+  const markup = channelNames.map((name, index) => {
+    const color = CHANNEL_COLORS[index % CHANNEL_COLORS.length];
+    return `<span><i style="color:${color};background:${color}"></i><b>${escapeHtml(name)}</b></span>`;
+  }).join("");
+  elements.channelLegend.innerHTML = markup;
+  elements.spectrumLegend.innerHTML = markup;
+}
+
+function resetSignalViews() {
+  state.signal = null;
+  if (state.animationFrame) cancelAnimationFrame(state.animationFrame);
+  state.animationFrame = null;
+  elements.signalPlaceholder.style.display = "";
+  elements.spectrumPlaceholder.style.display = "";
+  [elements.signalCanvas, elements.spectrumCanvas].forEach(canvas => {
+    const context = canvas.getContext("2d");
+    context.clearRect(0, 0, canvas.width, canvas.height);
   });
 }
 
@@ -346,3 +647,13 @@ function formatDuration(milliseconds) {
 
 function formatNumber(value) { return new Intl.NumberFormat("zh-CN").format(value); }
 function escapeHtml(value) { const node = document.createElement("span"); node.textContent = value; return node.innerHTML; }
+function formatSubjectLabel(datasetKey, subject) {
+  if (datasetKey === "bnci2014_004") {
+    return `B${String(Number(subject)).padStart(2, "0")}`;
+  }
+  return subject;
+}
+function toFiniteNumber(value) {
+  const number = Number(value);
+  return Number.isFinite(number) ? number : null;
+}

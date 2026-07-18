@@ -47,6 +47,9 @@
           <button id="startButton" class="primary-button" disabled>
             <span class="play-icon">▶</span><span>开始单次推理</span>
           </button>
+          <label class="speed-control">数据集
+            <select id="datasetSelect"></select>
+          </label>
           <label class="speed-control">受试者
             <select id="subjectSelect"></select>
           </label>
@@ -79,7 +82,7 @@
         <div class="card-heading compact">
           <div>
             <p class="section-kicker">EEG WINDOW</p>
-            <h3>BCICIV 评估窗口 · 运动皮层通道</h3>
+            <h3 id="signalTitle">BCICIV 评估窗口 · 运动皮层通道</h3>
           </div>
           <div id="channelLegend" class="legend channel-legend">8 CHANNELS</div>
         </div>
@@ -105,6 +108,25 @@
         </div>
         <div class="truth-row"><span>拒识判断</span><strong id="rejectionValue">—</strong></div>
         <div class="truth-row"><span>真实标签</span><strong id="truthValue">—</strong></div>
+      </article>
+
+      <article class="card spectrum-card">
+        <div class="card-heading compact">
+          <div>
+            <p class="section-kicker">FFT SPECTRUM</p>
+            <h3 id="spectrumTitle">全部模型输入 EEG · 叠加频谱</h3>
+          </div>
+          <div id="spectrumLegend" class="legend channel-legend"></div>
+        </div>
+        <div class="canvas-wrap spectrum-canvas-wrap">
+          <canvas id="spectrumCanvas"></canvas>
+          <div id="spectrumPlaceholder" class="canvas-placeholder">等待载入 FFT 频谱</div>
+        </div>
+        <div class="axis-note">
+          <span>0 Hz</span>
+          <span>Hann 窗 FFT · 各通道峰值归一化 · dB</span>
+          <span id="spectrumAxisEnd">40 Hz</span>
+        </div>
       </article>
     </section>
 
